@@ -8,8 +8,8 @@ This repository has no source code. The images are on the [releases page](../../
 | `ghcr.io/pinegrove-ai/pinegrove-app-knowledge-base` | The API, on port 5259 |
 | `ghcr.io/pinegrove-ai/pinegrove-app-knowledge-base-web` | The web app, on port 3004 |
 
-They run on linux/amd64 and can be downloaded without a login. Each release gives the images' digests: use them
-to be sure you always run the same build. There is no `latest`.
+They run on linux/amd64 and linux/arm64 (v0.53.0 on amd64 only) and can be downloaded without a login. Each
+release gives the images' digests: use them to be sure you always run the same build. There is no `latest`.
 
 ## What it needs
 
