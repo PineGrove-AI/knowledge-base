@@ -1,0 +1,130 @@
+# Publishes a knowledge base release from Pinegrove's Gitea, where the source is: copies its two images to
+# ghcr.io/pinegrove-ai with the same digests, and makes a release here that names them, with
+# THIRD-PARTY-NOTICES.txt, which LICENSE refers to. It builds nothing.
+#
+# Started by hand (Actions, "Publish a release", Run workflow) for a version that is released on Gitea and
+# whose Gitea release has knowledge-base-THIRD-PARTY-NOTICES.txt. Safe to run again: what is already here
+# must be the same, and a published version never changes.
+#
+# The images are public as soon as they are pushed, and a public package can't be made private again: check
+# a version's images before publishing it.
+#
+# Pushes and releases with the workflow's own token. Repository secrets, for reading from Gitea:
+#   GITEA_USERNAME, GITEA_TOKEN  a Gitea user that can read pinegrove/pinegrove-app, and a token of theirs
+#                                with only read:package and read:repository
+
+name: Publish a release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version released on Gitea, e.g. v1.2.3"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+      SOURCE: git.getpinegrove.eu/pinegrove
+      TARGET: ghcr.io/pinegrove-ai
+      GITEA_API: https://git.getpinegrove.eu/api/v1/repos/pinegrove/pinegrove-app
+    steps:
+      - name: Check the version
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a release version: $VERSION" >&2; exit 1; }
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: git.getpinegrove.eu
+          username: ${{ secrets.GITEA_USERNAME }}
+          password: ${{ secrets.GITEA_TOKEN }}
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download the notices
+        env:
+          GITEA_USERNAME: ${{ secrets.GITEA_USERNAME }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          curl -sSf -u "$GITEA_USERNAME:$GITEA_TOKEN" -o release.json "$GITEA_API/releases/tags/$VERSION" ||
+            { echo "No Gitea release $VERSION, or no access to it" >&2; exit 1; }
+          url=$(jq -r '.assets[] | select(.name == "knowledge-base-THIRD-PARTY-NOTICES.txt") | .browser_download_url' release.json)
+          [ -n "$url" ] || { echo "The Gitea release $VERSION has no knowledge-base-THIRD-PARTY-NOTICES.txt" >&2; exit 1; }
+          curl -sSfL -u "$GITEA_USERNAME:$GITEA_TOKEN" -o THIRD-PARTY-NOTICES.txt "$url"
+          [ -s THIRD-PARTY-NOTICES.txt ] || { echo "The notices are empty" >&2; exit 1; }
+
+      - name: Copy the images
+        run: |
+          set -euo pipefail
+          fail() { echo "$*" >&2; exit 1; }
+          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' | tr -d '"'; }
+          # The digest, or nothing if the image isn't there. Any other error stops, so that a failed lookup
+          # never looks like a version that isn't published.
+          digest_if_published() {
+            local out
+            if out=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' 2>&1); then
+              tr -d '"' <<<"$out"
+            elif ! grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then
+              fail "Can't look up $1: $out"
+            fi
+          }
+
+          images=(pinegrove-app-knowledge-base pinegrove-app-knowledge-base-web)
+          # Check both before copying either.
+          for image in "${images[@]}"; do
+            from=$(digest "$SOURCE/$image:$VERSION") || fail "Can't read $SOURCE/$image:$VERSION"
+            docker buildx imagetools inspect "$SOURCE/$image:$VERSION" --format '{{json .Image}}' |
+              grep -E '"architecture": *"amd64"' > /dev/null || fail "$image:$VERSION has no linux/amd64"
+            to=$(digest_if_published "$TARGET/$image:$VERSION")
+            [ -z "$to" ] || [ "$to" = "$from" ] || fail "$TARGET/$image:$VERSION is already published, and differs"
+            echo "$image $from" >> digests.txt
+          done
+
+          while read -r image from; do
+            # Without a new index around a single-platform image, so the digest stays the same.
+            docker buildx imagetools create --prefer-index=false --tag "$TARGET/$image:$VERSION" "$SOURCE/$image:$VERSION"
+            [ "$(digest "$TARGET/$image:$VERSION")" = "$from" ] || fail "$TARGET/$image:$VERSION doesn't have the released digest"
+          done < digests.txt
+
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Docker images (the digest identifies exactly this build):"
+            echo
+            while read -r image digest; do echo "- \`$TARGET/$image:$VERSION@$digest\`"; done < digests.txt
+          } > notes.md
+
+          if gh release view "$VERSION" --json body --jq .body > existing.md 2> error.txt; then
+            [ "$(tr -d '\r' < existing.md)" = "$(cat notes.md)" ] || { echo "The release $VERSION exists, and its text differs" >&2; exit 1; }
+            # The notices: one that is already there stays.
+            if gh release view "$VERSION" --json assets --jq '.assets[].name' | grep -qx THIRD-PARTY-NOTICES.txt; then
+              echo "The release $VERSION is already there"
+            else
+              gh release upload "$VERSION" THIRD-PARTY-NOTICES.txt
+            fi
+          elif grep -q 'release not found' error.txt; then
+            gh release create "$VERSION" THIRD-PARTY-NOTICES.txt --title "$VERSION" --notes-file notes.md --target "$GITHUB_SHA"
+          else
+            cat error.txt >&2
+            exit 1
+          fi

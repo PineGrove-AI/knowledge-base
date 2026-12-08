@@ -21,7 +21,7 @@ to be sure you always run the same build. There is no `latest`.
 It is configured with environment variables: `KB_DATABASE_CONNECTION_STRING`, `KB_STORAGE_*`, `MODELS_*`,
 `PINEGROVE_*` and `DOCLING_BASE_URL` for the API, and `VITE_*` for the web app.
 [PxWeb with AI search](https://github.com/PineGrove-AI/pxweb-ai-search) runs it this way, in
-`deliver/dst/docker-compose.yml`.
+`deploy/docker-compose.yml`.
 
 **With `PINEGROVE_AUTH_MODE=single-tenant` there is no sign-in: anyone who can reach the API or the web app can
 use it.** Keep them on a private network.
